@@ -13,13 +13,14 @@ import aiohttp
 from homeassistant.components import frontend, panel_custom
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_entry_oauth2_flow, config_validation as cv, issue_registry as ir
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.typing import ConfigType
 
-from . import api, meters, oauth, oldlog, websocket
+from . import api, live, meters, oauth, oldlog, websocket
 from .const import (
     CARD_URL,
     CONF_OLD_METER,
@@ -81,6 +82,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except (aiohttp.ClientError, TimeoutError) as err:
         raise ConfigEntryNotReady("porabim.com did not answer") from err
     link = api.PorabimLink(entry, session, options=dict(entry.options))
+    link.live = live.Live(hass, link)
+    await link.live.async_load()
     hass.data[DOMAIN][entry.entry_id] = link
     if entry.options.get(CONF_SIDEBAR, True):
         link.panel_url = _panel_url(hass, entry)
@@ -102,6 +105,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, oldlog.async_upload(hass, link, entry, entry.data.get(CONF_OLD_METER)), f"{DOMAIN} old log upload"
     )
     entry.async_create_background_task(hass, _async_meters_then_sensors(hass, link), f"{DOMAIN} meters")
+
+    # merilnik v živo: povezave se odprejo, ko je Home Assistant zagnan, in zaprejo s 1000 ob ustavitvi
+    @callback
+    def _start_live(_: HomeAssistant) -> None:
+        link.live.start()
+
+    async def _stop_live(_: Event) -> None:
+        await link.live.async_stop()
+
+    entry.async_on_unload(async_at_started(hass, _start_live))
+    entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _stop_live))
     return True
 
 
@@ -110,6 +124,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     link = hass.data[DOMAIN].pop(entry.entry_id, None)
+    if link is not None and link.live is not None:
+        await link.live.async_stop()
     if link is not None and link.panel_url:
         frontend.async_remove_panel(hass, link.panel_url)
     return True
@@ -123,7 +139,8 @@ async def _async_meters_then_sensors(hass: HomeAssistant, link: api.PorabimLink)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Izbris vnosa konča njegovo povezavo na porabim (napake prezremo) in izbriše zapis iz 1.x, ki še čaka."""
+    """Izbris vnosa konča njegovo povezavo na porabim (napake prezremo) in izbriše zapis iz 1.x, ki še čaka, ter vire
+    merilnika v živo."""
     if "token" in entry.data:
         try:
             implementation = await config_entry_oauth2_flow.async_get_config_entry_implementation(hass, entry)
@@ -136,6 +153,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_CONNECT}_{entry.entry_id}")
     ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_OLD_LOG}_{entry.entry_id}")
     await oldlog.store(hass, entry).async_remove()
+    await live.store(hass, entry.entry_id).async_remove()
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

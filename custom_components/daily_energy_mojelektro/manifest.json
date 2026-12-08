@@ -1,6 +1,7 @@
 {
   "domain": "daily_energy_mojelektro",
   "name": "Daily Energy for Moj Elektro",
+  "after_dependencies": ["recorder"],
   "codeowners": ["@Sabotin"],
   "config_flow": true,
   "dependencies": ["auth", "frontend", "http", "panel_custom", "websocket_api"],
@@ -9,5 +10,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/Sabotin/Daily-Energy-MojElektro/issues",
   "requirements": [],
-  "version": "3.0.9"
+  "version": "3.1.0"
 }

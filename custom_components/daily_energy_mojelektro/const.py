@@ -4,16 +4,29 @@
 # any part of this file without written permission is not allowed. See LICENSE.
 """Konstante za Daily Energy za Moj Elektro."""
 
-DOMAIN = "daily_energy_mojelektro"
-VERSION = "3.0.9"
+import os
+import re
 
-PORABIM = "https://porabim.com"
+DOMAIN = "daily_energy_mojelektro"
+VERSION = "3.1.0"
+
+
+def _porabim(value: str | None) -> str:
+    """Naslov porabim: vedno https://porabim.com. Samo za razvoj ga spremenljivka okolja DAILY_ENERGY_PORABIM zamenja z
+    lokalnim porabim (npr. http://localhost:8787), za vse naslove skupaj; drugačna vrednost se prezre."""
+    found = re.fullmatch(r"(https?://[A-Za-z0-9.-]+(?::\d{1,5})?)/?", (value or "").strip())
+    return found.group(1) if found else "https://porabim.com"
+
+
+PORABIM = _porabim(os.environ.get("DAILY_ENERGY_PORABIM"))
 CLIENT_ID = DOMAIN
 AUTHORIZE_URL = f"{PORABIM}/ha/connect"
 TOKEN_URL = f"{PORABIM}/ha/token"
 REVOKE_URL = f"{PORABIM}/ha/revoke"
 API_URL = f"{PORABIM}/api"
 CARD_URL = f"{PORABIM}/ha/card.js?v={VERSION}"
+# Merilnik v živo (live.py): povezave WebSocket gredo samo na isti porabim (https → wss, http → ws)
+LIVE_BASE = re.sub(r"^http", "ws", PORABIM)
 # Edina preusmeritev, ki jo porabim sprejme; deluje ne glede na to, ali je integracija "my" naložena
 REDIRECT_URI = "https://my.home-assistant.io/redirect/oauth"
 

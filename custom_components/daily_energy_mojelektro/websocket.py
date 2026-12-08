@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Sabotin (https://github.com/Sabotin). All rights reserved.
 # Personal, non-commercial use through HACS only. Copying, modifying, sharing or reusing
 # any part of this file without written permission is not allowed. See LICENSE.
-"""API websocket za kartico porabim: seznam vnosov in en ukaz za posredovanje."""
+"""API websocket za kartico porabim: seznam vnosov, en ukaz za posredovanje in viri merilnika v živo."""
 from __future__ import annotations
 
 from typing import Any
@@ -13,14 +13,19 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
-from . import api, meters
+from . import api, live, meters
 from .const import DOMAIN
+
+METER = vol.All(str, vol.Length(min=1, max=100))
 
 
 @callback
 def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_entries)
     websocket_api.async_register_command(hass, ws_api)
+    websocket_api.async_register_command(hass, ws_live_get)
+    websocket_api.async_register_command(hass, ws_live_set)
+    websocket_api.async_register_command(hass, ws_live_del)
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/entries"})
@@ -77,3 +82,70 @@ async def ws_api(hass: HomeAssistant, connection: websocket_api.ActiveConnection
         # Izbriši račun: računa porabim ni več, zato tudi ne njegovih vnosov (Naprave in storitve, stranska vrstica, entitete)
         for entry in hass.config_entries.async_entries(DOMAIN):
             hass.async_create_task(hass.config_entries.async_remove(entry.entry_id), f"{DOMAIN} remove {entry.entry_id}")
+
+
+def _link(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> api.PorabimLink | None:
+    link = hass.data.get(DOMAIN, {}).get(msg["entry_id"])
+    if link is None or link.live is None:
+        connection.send_error(msg["id"], "not_found", "Daily Energy entry not found")
+        return None
+    return link
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/live_get", vol.Required("entry_id"): str})
+@callback
+def ws_live_get(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Viri merilnika v živo za kartico: izbrane entitete, ali vir ima naslov in ali je povezan. Naslova nikoli."""
+    if (link := _link(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], link.live.get())
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/live_set",
+        vol.Required("entry_id"): str,
+        vol.Required("meter"): METER,
+        vol.Required("source"): str,
+        vol.Required("sensors"): dict,
+        vol.Optional("url"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_live_set(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Shrani vir (entitete in nov naslov) in znova zažene samo njegovo povezavo. Samo skrbniki Home Assistanta."""
+    if (link := _link(hass, connection, msg)) is None:
+        return
+    source = msg["source"]
+    sensors = live.picked(hass, source, msg["sensors"]) if live.valid_source(source) else None
+    if sensors is None:
+        connection.send_error(msg["id"], "invalid_format", "Not allowed entities for this source")
+        return
+    if "url" in msg and not live.valid_url(msg["url"]):
+        connection.send_error(msg["id"], "invalid_format", "Not a porabim live address")
+        return
+    if not await link.live.async_set(msg["meter"], source, sensors, msg.get("url")):
+        connection.send_error(msg["id"], "invalid_format", "No address for this source")
+        return
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/live_del",
+        vol.Required("entry_id"): str,
+        vol.Required("meter"): METER,
+        vol.Required("source"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_live_del(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Zapre povezavo vira in ga pozabi (tudi kadar ga ni). Samo skrbniki Home Assistanta."""
+    if (link := _link(hass, connection, msg)) is None:
+        return
+    if not live.valid_source(msg["source"]):
+        connection.send_error(msg["id"], "invalid_format", "Not a source")
+        return
+    await link.live.async_delete(msg["meter"], msg["source"])
+    connection.send_result(msg["id"], {"ok": True})

@@ -44,6 +44,8 @@ class PorabimLink:
     refused: bool = False
     # možnosti ob nastavitvi: vnos se znova naloži samo ob njihovi spremembi (__init__._async_reload)
     options: dict[str, Any] = field(default_factory=dict)
+    # live.Live: viri merilnika v živo in njihove povezave, nastavi se ob nastavitvi vnosa
+    live: Any = None
     # zadnje merilno mesto je odstranila plošča (meters/remove → last): prazen račun je namenski, vnos ostane, dokler
     # se ne naloži znova ali dokler posnetek spet ne navede merilnega mesta
     emptied: bool = False
