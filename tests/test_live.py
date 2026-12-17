@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import time
+import types
 from unittest.mock import patch
 
 import aiohttp
@@ -1024,3 +1025,451 @@ async def test_big_span_is_halved_to_fit_a_frame(hass, linked_entry, hass_ws_cli
     assert span["next"] == rows[len(span["ei"])][0]
     hass.config.components.remove("recorder")
     assert line_.lines
+
+
+# --- zgodovina moči ---
+
+P0 = 1_768_509_900  # 2026-01-15 20:45:00 UTC
+PNOW = 1_768_564_800  # 2026-01-16 12:00:00 UTC
+PDAY = 1_768_435_200  # 2026-01-15 00:00:00 UTC
+WATT = {"device_class": "power", "unit_of_measurement": "W"}
+KW = {"device_class": "power", "unit_of_measurement": "kW"}
+PKEY = live.power.key(PLUG["p"], None)
+PLUG_HELLO = {
+    "t": "hello",
+    "v": 1,
+    "ha": VERSION,
+    "has": ["p", "ei"],
+    "ids": {"ei": hashlib.sha256(PLUG["ei"].encode()).hexdigest()[:8]},
+}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Ura Home Assistanta za zgodovino moči: 2026-01-16 12:00 UTC."""
+    monkeypatch.setattr(live.power, "time", types.SimpleNamespace(time=lambda: float(PNOW)))
+    monkeypatch.setattr(live, "time", types.SimpleNamespace(time=lambda: float(PNOW), monotonic=time.monotonic))
+
+
+async def _runs(hass: HomeAssistant, *runs) -> None:
+    """Teki zapisovalnika v bazi: (začetek, konec, zaprt nepravilno)."""
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.db_schema import RecorderRuns
+    from homeassistant.components.recorder.util import session_scope
+    from homeassistant.util import dt as dt_util
+
+    def add() -> None:
+        with session_scope(hass=hass) as session:
+            for start, end, crashed in runs:
+                at = dt_util.utc_from_timestamp(start)
+                session.add(RecorderRuns(start=at, end=dt_util.utc_from_timestamp(end), closed_incorrect=crashed, created=at))
+
+    await get_instance(hass).async_add_executor_job(add)
+
+
+def _power(hass: HomeAssistant, at: float, value: str, attributes: dict = WATT, entity: str = PLUG["p"]) -> None:
+    hass.states.async_set(entity, value, attributes, timestamp=float(at))
+
+
+async def _plug(hass, hass_ws_client, entry, porabim, token=D, **kwargs) -> FakeLine:
+    """Naprava d1 s shranjenimi stanji: zapisovalnik počaka, vnos se naloži, povezava se odpre."""
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    await async_wait_recording_done(hass)
+    if entry.entry_id not in hass.data.get(DOMAIN, {}):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return await _open(hass, hass_ws_client, entry, porabim, token, source="d1", sensors=PLUG, **kwargs)
+
+
+async def _pspan(line: FakeLine, ident: int, count: int = 1) -> dict:
+    await until(lambda: sum(1 for f in line.json() if f["t"] == "pspan" and f["id"] == ident) >= count)
+    return [f for f in line.json() if f["t"] == "pspan" and f["id"] == ident][-1]
+
+
+def _ask(ident: int, start: int, end: int, pkey: str = PKEY) -> dict:
+    return {"t": "pget", "id": ident, "pkey": pkey, "from": start, "to": end}
+
+
+async def test_pget_answers_energy_per_quarter_from_recorded_power(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock):
+    _states(hass)
+    await _runs(hass, (PDAY, PNOW, False))
+    # 2,4 kW 75 minut, po pol ure enkrat znova sporočeno; pet četrt ur po 600 Wh, skupaj 3 000 Wh
+    _power(hass, P0 - 300, "0")
+    _power(hass, P0, "2400")
+    _power(hass, P0 + 1800, "2400")
+    _power(hass, P0 + 4500, "0")
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    assert line.json()[0] == {**PLUG_HELLO, "phist": 1, "pkey": PKEY}
+    await line.send(_ask(7, P0, P0 + 4500))
+    assert await _pspan(line, 7) == {
+        "t": "pspan",
+        "id": 7,
+        "pkey": PKEY,
+        "from": P0,
+        "to": P0 + 4500,
+        "wh": [600, 600, 600, 600, 600],
+        "sec": [900, 900, 900, 900, 900],
+        "upto": PNOW,
+    }
+    # isti odgovor drugič; vrednosti tečejo naprej
+    await line.send(_ask(8, P0, P0 + 4500))
+    again = await _pspan(line, 8)
+    assert (again["wh"], again["sec"]) == ([600] * 5, [900] * 5)
+    # četrt ure pred vklopom je izmerjena 0 šele od prvega stanja (5 minut), pred njim ni dokaza
+    await line.send(_ask(9, P0 - 1800, P0))
+    before = await _pspan(line, 9)
+    assert (before["wh"], before["sec"]) == ([None, 0], [0, 300])
+
+
+async def test_pget_units_unavailable_and_a_stop_of_home_assistant(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock):
+    _states(hass)
+    start = P0 + 4500  # 22:00
+    # Home Assistant ugasnjen od 22:50 do 23:10
+    await _runs(hass, (PDAY, start + 3000, False), (start + 4200, PNOW, False))
+    _power(hass, start, "0")
+    _power(hass, start + 1200, "1.2", KW)
+    _power(hass, start + 1800, "unavailable")
+    _power(hass, start + 2400, "0")
+    _power(hass, start + 4500, "300")
+    _power(hass, start + 5400, "0")
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    await line.send(_ask(1, start, start + 5400))
+    reply = await _pspan(line, 1)
+    # 0 W; 0 W 5 min + 1,2 kW 10 min; nedosegljivo 10 min + 0 W 5 min; 0 W do izpada; izpad; 300 W zadnjih 15 min
+    assert reply["wh"] == [0, 200, 0, 0, None, 75]
+    assert reply["sec"] == [900, 900, 300, 300, 0, 900]
+
+
+async def test_pget_a_run_that_did_not_close_and_the_live_last_report(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock):
+    _states(hass)
+    # izpad napajanja ob neznanem času: tek v bazi se konča z začetkom naslednjega (P0 + 1500)
+    await _runs(hass, (PDAY, P0 + 1500, True), (P0 + 1500, PNOW, False))
+    _power(hass, P0 - 60, "600")
+    _power(hass, P0 + 120, "600")
+    _power(hass, P0 + 1560, "900")
+    # stanje, ki še velja: zadnje poročilo ima samo stanje zdaj (zapisovalnik ga zapiše ob naslednji spremembi)
+    _power(hass, P0 + 1560 + 5400, "900")
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    await line.send(_ask(1, P0, P0 + 10 * 900))
+    reply = await _pspan(line, 1)
+    # v teku ni pisal nihče drug: 600 W samo do svojega poročila (120 s); 900 W od +1560 do ure po zadnjem poročilu
+    assert reply["sec"] == [120, 240, 900, 900, 900, 900, 900, 900, 900, 900]
+    assert reply["wh"] == [20, 60, 225, 225, 225, 225, 225, 225, 225, 225]
+    # druga entiteta je v tem teku pisala še pri +1020: tek je živel do tja, 600 W velja do tja
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    hass.states.async_set("sensor.temperatura", "20", {"device_class": "temperature", "unit_of_measurement": "°C"}, timestamp=float(P0 + 1020))
+    hass.states.async_set("sensor.temperatura", "22", {"device_class": "temperature", "unit_of_measurement": "°C"}, timestamp=float(P0 + 1700))
+    await async_wait_recording_done(hass)
+    await line.send(_ask(2, P0, P0 + 2 * 900))
+    reply = await _pspan(line, 2)
+    assert reply["sec"] == [900, 120 + 240]
+    assert reply["wh"] == [150, 20 + 60]
+
+
+async def test_pget_without_history_is_all_null(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock):
+    _states(hass)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    await line.send(_ask(3, P0, P0 + 2700))
+    assert await _pspan(line, 3) == {**_ask(3, P0, P0 + 2700), "t": "pspan", "wh": [None, None, None], "sec": [0, 0, 0], "upto": PNOW}
+
+
+async def test_pget_reads_in_chunks_and_refuses_too_many_rows(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock, monkeypatch):
+    _states(hass)
+    await _runs(hass, (PDAY, PNOW, False))
+    for i in range(30):
+        _power(hass, P0 - 10 + i * 61, str(100 + 37 * (i % 7)))
+    _power(hass, P0 + 1830, "0")
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    await line.send(_ask(1, P0, P0 + 1800))
+    whole = await _pspan(line, 1)
+    assert whole["sec"] == [900, 900] and all(wh > 0 for wh in whole["wh"])
+    for ident, chunk in ((2, 1), (3, 2), (4, 7)):
+        monkeypatch.setattr(live.power, "CHUNK", chunk)
+        await line.send(_ask(ident, P0, P0 + 1800))
+        assert {**await _pspan(line, ident), "id": 1} == whole
+    monkeypatch.setattr(live.power, "ROWS_MAX", 20)
+    await line.send(_ask(5, P0, P0 + 1800))
+    assert await _pspan(line, 5) == {**_ask(5, P0, P0 + 1800), "t": "pspan", "error": "toobig"}
+    # manjše okno gre
+    await line.send(_ask(6, P0, P0 + 900))
+    assert (await _pspan(line, 6))["wh"] == whole["wh"][:1]
+
+
+async def test_pget_refusals(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock):
+    _states(hass)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    for ident, ask, error in [
+        (1, _ask(1, P0, P0 + 900, "drugkljuc"), "changed"),
+        (2, _ask(2, P0 + 1, P0 + 900), "invalid"),
+        (3, _ask(3, P0, P0 + 101 * 900), "invalid"),
+        (4, _ask(4, P0 + 900, P0), "invalid"),
+        (5, _ask(5, PNOW - 14 * 86400, PNOW - 14 * 86400 + 900), "invalid"),
+        (6, _ask(6, PNOW + 900, PNOW + 1800), "invalid"),
+    ]:
+        await line.send(ask)
+        assert await _pspan(line, ident) == {**ask, "t": "pspan", "error": error}
+    # brez odgovora: ni id-ja, ključa ali mej; povezava živi naprej
+    for bad in [{"t": "pget", "pkey": PKEY, "from": P0, "to": P0 + 900}, {"t": "pget", "id": 0, "pkey": PKEY, "from": P0, "to": P0 + 900},
+                {"t": "pget", "id": 9, "from": P0, "to": P0 + 900}, {"t": "pget", "id": 9, "pkey": PKEY, "from": "x", "to": P0}]:
+        await line.send(bad)
+    await line.send(_ask(10, PNOW - 900, PNOW + 900))
+    last = await _pspan(line, 10)
+    assert "error" not in last and last["upto"] == PNOW
+    assert [f["id"] for f in line.json() if f["t"] == "pspan"] == [1, 2, 3, 4, 5, 6, 10]
+
+
+async def test_pget_on_the_house_or_without_recorder_is_unavailable(hass, linked_entry, hass_ws_client, porabim):
+    await _setup(hass, linked_entry)
+    house = await _open(hass, hass_ws_client, linked_entry, porabim)
+    plug = await _open(hass, hass_ws_client, linked_entry, porabim, D, source="d1", sensors=PLUG)
+    # brez zapisovalnika hello nima polj zgodovine moči (kot 3.1.0)
+    assert plug.json()[0] == PLUG_HELLO
+    assert "phist" not in house.json()[0] and "pkey" not in house.json()[0]
+    for line in (house, plug):
+        ask = _ask(1, P0, P0 + 900, "karkoli")
+        await line.send(ask)
+        assert await _pspan(line, 1) == {**ask, "t": "pspan", "error": "unavailable"}
+
+
+async def test_house_never_offers_power_history(recorder_mock, hass, linked_entry, hass_ws_client, porabim):
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    _states(hass)
+    await async_wait_recording_done(hass)
+    assert await hass.config_entries.async_setup(linked_entry.entry_id)
+    await hass.async_block_till_done()
+    house = await _open(hass, hass_ws_client, linked_entry, porabim)
+    assert house.json()[0] == live.hello(HOUSE)
+    ask = _ask(1, P0, P0 + 900, live.power.key(HOUSE["p"], None))
+    await house.send(ask)
+    assert (await _pspan(house, 1))["error"] == "unavailable"
+
+
+async def test_entity_the_recorder_leaves_out_offers_no_power_history(recorder_mock, hass, linked_entry, hass_ws_client, porabim, monkeypatch):
+    from homeassistant.components.recorder import get_instance
+
+    _states(hass)
+    monkeypatch.setattr(get_instance(hass), "entity_filter", lambda entity_id: entity_id != PLUG["p"])
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    assert line.json()[0] == PLUG_HELLO
+
+
+async def test_second_pget_while_one_reads_is_busy(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock, monkeypatch):
+    _states(hass)
+    gate = asyncio.Event()
+    reads = []
+
+    async def slow(hass_, entity_id, start, end, since):
+        reads.append((entity_id, start, end, since))
+        await gate.wait()
+        return {"wh": [1], "sec": [900], "upto": PNOW}
+
+    monkeypatch.setattr(live.power, "async_read", slow)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    await line.send(_ask(1, P0, P0 + 900))
+    await until(lambda: reads)
+    await line.send(_ask(2, P0 + 900, P0 + 1800))
+    assert await _pspan(line, 2) == {**_ask(2, P0 + 900, P0 + 1800), "t": "pspan", "error": "busy"}
+    # vrednosti gredo medtem naprej
+    count = len(line.json())
+    await line.send({"t": "rate", "s": 1})
+    hass.states.async_set(PLUG["p"], "40", WATT)
+    await until(lambda: len(line.json()) > count)
+    assert line.json()[-1]["p"][1] == 40
+    gate.set()
+    assert (await _pspan(line, 1))["wh"] == [1]
+    # samo entiteta moči te naprave, nikoli kaj iz vprašanja
+    assert reads == [(PLUG["p"], P0, P0 + 900, None)]
+    await line.send(_ask(3, P0, P0 + 900))
+    assert (await _pspan(line, 3))["wh"] == [1]
+
+
+async def test_pget_waiting_for_its_turn_too_long_is_busy(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock, monkeypatch):
+    _states(hass)
+    monkeypatch.setattr(live.power, "READ_TIMEOUT", 0.05)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    lock = hass.data.setdefault(live.power._LOCK, asyncio.Lock())
+    async with lock:
+        await line.send(_ask(1, P0, P0 + 900))
+        assert (await _pspan(line, 1))["error"] == "busy"
+    monkeypatch.setattr(live.power, "READ_TIMEOUT", 40)
+    await line.send(_ask(2, P0, P0 + 900))
+    assert "error" not in await _pspan(line, 2)
+
+
+async def test_failed_read_is_unavailable_and_the_line_lives(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock, monkeypatch):
+    _states(hass)
+
+    def broken(self, hass_):
+        raise RuntimeError("db")
+
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    with patch.object(live.power._Read, "chunk", broken):
+        await line.send(_ask(1, P0, P0 + 900))
+        assert await _pspan(line, 1) == {**_ask(1, P0, P0 + 900), "t": "pspan", "error": "unavailable"}
+    await line.send(_ask(2, P0, P0 + 900))
+    assert "error" not in await _pspan(line, 2)
+    assert not line.done
+
+
+async def test_replaced_power_entity_gets_a_new_key_and_no_older_history(recorder_mock, hass, linked_entry, hass_ws_client, hass_storage, porabim, clock, monkeypatch):
+    _states(hass)
+    await _runs(hass, (PDAY, PNOW, False))
+    other = "sensor.druga_moc"
+    _power(hass, PNOW - 7200, "1000", entity=other)
+    _power(hass, PNOW - 7200, "500")
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    stored = hass_storage[f"{DOMAIN}_live.{linked_entry.entry_id}"]["data"]["meters"]["m1"]["sources"]["d1"]
+    assert "since" not in stored
+    # isti p (drug števec ali nov naslov) obdrži ključ in ne dobi začetka
+    hass.states.async_set("sensor.drugi_stevec", "1", {"device_class": "energy", "unit_of_measurement": "kWh"})
+    msg = await _ws(hass_ws_client, hass, _set(linked_entry, source="d1", sensors={**PLUG, "ei": "sensor.drugi_stevec"}))
+    assert msg["success"]
+    await until(lambda: len(porabim.open_lines(D)) == 2 and len(porabim.open_lines(D)[-1].frames) >= 2)
+    same = porabim.open_lines(D)[-1]
+    assert same.json()[0]["pkey"] == PKEY and "pfrom" not in same.json()[0]
+    # drug p: nov ključ, pfrom = sekunda zamenjave, pred njo nič
+    msg = await _ws(hass_ws_client, hass, _set(linked_entry, source="d1", sensors={"p": other, "ei": PLUG["ei"]}))
+    assert msg["success"]
+    await until(lambda: len(porabim.open_lines(D)) == 3 and len(porabim.open_lines(D)[-1].frames) >= 2)
+    new = porabim.open_lines(D)[-1]
+    key = live.power.key(other, PNOW)
+    assert new.json()[0] == {**PLUG_HELLO, "phist": 1, "pkey": key, "pfrom": PNOW}
+    assert key != PKEY != live.power.key(other, None)
+    assert hass_storage[f"{DOMAIN}_live.{linked_entry.entry_id}"]["data"]["meters"]["m1"]["sources"]["d1"]["since"] == PNOW
+    await new.send(_ask(1, PNOW - 3600, PNOW, key))
+    reply = await _pspan(new, 1)
+    assert (reply["wh"], reply["sec"]) == ([None] * 4, [0] * 4)
+    # stari ključ na novi povezavi
+    await new.send(_ask(3, PNOW - 3600, PNOW, PKEY))
+    assert (await _pspan(new, 3))["error"] == "changed"
+    # ukaz live_get začetka in ključa ne kaže
+    msg = await _ws(hass_ws_client, hass, {"type": f"{DOMAIN}/live_get", "entry_id": linked_entry.entry_id})
+    assert msg["result"]["meters"]["m1"]["sources"]["d1"] == {"sensors": {"p": other, "ei": PLUG["ei"]}, "url": True, "connected": True}
+    # po ponovnem zagonu isti ključ in začetek
+    await hass.config_entries.async_unload(linked_entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(linked_entry.entry_id)
+    await until(lambda: len(porabim.open_lines(D)) == 4 and len(porabim.open_lines(D)[-1].frames) >= 2)
+    assert porabim.open_lines(D)[-1].json()[0] == new.json()[0]
+    # nazaj na prvo entiteto: spet nov ključ (ne prvotni)
+    monkeypatch.setattr(live, "time", types.SimpleNamespace(time=lambda: float(PNOW + 60), monotonic=time.monotonic))
+    msg = await _ws(hass_ws_client, hass, _set(linked_entry, source="d1", sensors=PLUG))
+    assert msg["success"]
+    await until(lambda: len(porabim.open_lines(D)) == 5 and len(porabim.open_lines(D)[-1].frames) >= 2)
+    back = porabim.open_lines(D)[-1].json()[0]
+    assert back["pfrom"] == PNOW + 60 and back["pkey"] == live.power.key(PLUG["p"], PNOW + 60) != PKEY
+
+
+async def test_reply_never_reaches_a_replacement_line(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock, monkeypatch):
+    _states(hass)
+    gate = asyncio.Event()
+    started = []
+    cancelled = []
+
+    async def slow(hass_, entity_id, start, end, since):
+        started.append(entity_id)
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled.append(entity_id)
+            raise
+        return {"wh": [1], "sec": [900], "upto": PNOW}
+
+    monkeypatch.setattr(live.power, "async_read", slow)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    await line.send(_ask(1, P0, P0 + 900))
+    await until(lambda: started)
+    # nova izbira med branjem: branje se prekine, nova povezava odgovora ne dobi
+    msg = await _ws(hass_ws_client, hass, _set(linked_entry, source="d1", sensors={"p": "sensor.hisa_moc", "ei": PLUG["ei"]}))
+    assert msg["success"]
+    await until(lambda: len(porabim.open_lines(D)) == 2 and len(porabim.open_lines(D)[-1].frames) >= 2)
+    await until(lambda: cancelled == [PLUG["p"]])
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert not any(f["t"] == "pspan" for f in line.json())
+    assert not any(f["t"] == "pspan" for f in porabim.open_lines(D)[-1].json())
+    # tudi ob odstranitvi in ob zaprtju povezave
+    gate.clear()
+    new = porabim.open_lines(D)[-1]
+    await new.send(_ask(2, P0, P0 + 900, new.json()[0]["pkey"]))
+    await until(lambda: len(started) == 2)
+    await new.close(1001)
+    await until(lambda: len(cancelled) == 2)
+
+
+async def test_a_server_that_never_asks_sees_the_line_as_before(recorder_mock, hass, linked_entry, hass_ws_client, porabim):
+    _states(hass)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    frames = line.json()
+    # hello s tremi polji več in vse vrednosti; nič drugega brez vprašanja
+    assert {key: value for key, value in frames[0].items() if key not in ("phist", "pkey")} == PLUG_HELLO
+    assert frames[1]["t"] == "r" and set(frames[1]) == {"t", "p", "ei"}
+    await line.send({"t": "get", "id": 1, "from": 0, "to": time.time()})
+    await until(lambda: any(f["t"] == "span" for f in line.json()))
+    assert {f["t"] for f in line.json()} == {"hello", "r", "span"}
+
+
+async def test_source_stored_by_3_1_0_loads_and_offers_history(recorder_mock, hass, linked_entry, hass_storage, porabim):
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    _states(hass)
+    await async_wait_recording_done(hass)
+    hass_storage[f"{DOMAIN}_live.{linked_entry.entry_id}"] = {
+        "version": 1,
+        "key": f"{DOMAIN}_live.{linked_entry.entry_id}",
+        "data": {"meters": {"m1": {"sources": {
+            "d1": {"sensors": PLUG, "url": porabim.url(D), "replaced": False},
+            "d2": {"sensors": PLUG, "url": porabim.url(B), "replaced": False, "since": "x"},
+            "h": {"sensors": HOUSE, "url": porabim.url(A), "replaced": False, "since": 5},
+        }}}},
+    }
+    assert await hass.config_entries.async_setup(linked_entry.entry_id)
+    await until(lambda: all(porabim.open_lines(t) and porabim.open_lines(t)[-1].frames for t in (A, B, D)))
+    for token in (D, B):
+        assert porabim.open_lines(token)[-1].json()[0] == {**PLUG_HELLO, "phist": 1, "pkey": PKEY}
+    assert porabim.open_lines(A)[-1].json()[0] == live.hello(HOUSE)
+
+
+async def test_pget_now_reads_what_was_written_a_moment_ago(recorder_mock, hass, linked_entry, hass_ws_client, porabim):
+    """Brez prestavljene ure: tek zapisovalnika zdaj, stanje tik pred vprašanjem je v odgovoru (čakanje na zapis v bazo)."""
+    if time.time() % 900 > 880:
+        # ne čez mejo četrt ure
+        await asyncio.sleep(900.1 - time.time() % 900)
+    _states(hass)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    hass.states.async_set(PLUG["p"], "3600", WATT)
+    wrote = time.time()
+    await asyncio.sleep(2.2)
+    hass.states.async_set(PLUG["p"], "0", WATT)
+    zero = time.time()
+    start = int(wrote) // 900 * 900
+    await line.send(_ask(1, start - 900, start + 900))
+    reply = await _pspan(line, 1)
+    assert "error" not in reply and abs(reply["upto"] - time.time()) < 5
+    # pred to četrt ure nič; v njej 3 600 W (1 Wh na sekundo) od zapisa do stanja 0 ali do cele sekunde ob branju
+    assert reply["sec"][0] == 0 and reply["wh"][0] is None
+    assert reply["sec"][1] >= 1
+    assert abs(reply["wh"][1] - (min(zero, reply["upto"]) - wrote)) <= 0.2
+
+
+async def test_more_than_four_unanswered_pgets_are_dropped(recorder_mock, hass, linked_entry, hass_ws_client, porabim, clock, monkeypatch):
+    _states(hass)
+    gate = asyncio.Event()
+    asked = []
+
+    async def held(self, ws, ident, pkey, start, end):
+        asked.append(ident)
+        await gate.wait()
+
+    monkeypatch.setattr(live.Line, "_async_power", held)
+    line = await _plug(hass, hass_ws_client, linked_entry, porabim)
+    for ident in range(1, 7):
+        await line.send(_ask(ident, P0, P0 + 900))
+    await line.send({"t": "rate", "s": 1})
+    hass.states.async_set(PLUG["p"], "41", WATT)
+    await until(lambda: line.json()[-1].get("p", [0, 0])[1] == 41)
+    assert asked == [1, 2, 3, 4]
+    gate.set()

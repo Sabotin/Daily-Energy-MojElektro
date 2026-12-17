@@ -5,8 +5,8 @@
 """Merilnik v živo: za vsak vir (merilnik hiše ali naprava) ena povezava WebSocket na porabim.
 
 Pošilja samo vrednosti izbranih entitet (moč, števca energije, moči in napetosti faz), na vprašanje porabim pa stanja
-števcev iz zapisovalnika. Tukaj se nič ne računa: četrturne podatke naredi porabim. Naslov povezave je skrivnost: nikoli v
-dnevniku in nikoli nazaj kartici.
+števcev iz zapisovalnika in, za napravo, energijo po četrt urah iz zapisane moči (power.py). Četrturne podatke naredi
+porabim. Naslov povezave je skrivnost: nikoli v dnevniku in nikoli nazaj kartici.
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.helpers.storage import Store
 from homeassistant.util.unit_conversion import ElectricPotentialConverter, EnergyConverter, PowerConverter
 
-from . import api, const
+from . import api, const, power
 from .const import DOMAIN, VERSION
 
 if TYPE_CHECKING:
@@ -96,6 +96,8 @@ TOO_MANY = 900
 LIVED = 60
 # vprašanja get v vrsti; porabim po 60 s brez odgovora vpraša znova
 GETS = 4
+# vprašanja pget naenkrat: eno bere, druga dobijo busy; več se jih prezre
+PGETS = 4
 
 
 def store(hass: HomeAssistant, entry_id: str) -> Store:
@@ -161,15 +163,17 @@ def reading(state: State | None, key: str, now: float) -> list[Any]:
     return [round(state.last_reported_timestamp, 3), number(state.state, state.attributes.get(ATTR_UNIT_OF_MEASUREMENT), key)]
 
 
-def hello(sensors: dict[str, str]) -> dict[str, Any]:
+def hello(sensors: dict[str, str], history: dict[str, Any] | None = None) -> dict[str, Any]:
     """Prvo sporočilo povezave: ključi vira in za vsak števec prvih 8 znakov sha256 njegovega id-ja (porabim tako ve, da
-    je števec zamenjan, in skoka ne šteje kot energijo; imen entitet ne dobi)."""
+    je števec zamenjan, in skoka ne šteje kot energijo; imen entitet ne dobi). `history`: polja zgodovine moči naprave
+    (phist, pkey, pfrom), kadar jo vir ponuja; starejši porabim jih prezre."""
     return {
         "t": "hello",
         "v": 1,
         "ha": VERSION,
         "has": [key for key in HOUSE_KEYS if key in sensors],
         "ids": {key: hashlib.sha256(sensors[key].encode()).hexdigest()[:8] for key in COUNTERS if key in sensors},
+        **(history or {}),
     }
 
 
@@ -356,13 +360,21 @@ class Pacer:
 class Line:
     """Povezava enega vira: odpre se s ključem vnosa, pošilja in se po pravilih pogodbe znova poveže ali ustavi."""
 
-    def __init__(self, live: Live, meter: str, source: str, url: str, sensors: dict[str, str]) -> None:
+    def __init__(
+        self, live: Live, meter: str, source: str, url: str, sensors: dict[str, str], since: int | None = None
+    ) -> None:
         self.live = live
         self.hass = live.hass
         self.meter = meter
         self.source = source
         self.url = url
         self.sensors = sensors
+        # zgodovina moči: sekunda, ko je ta entiteta moči zamenjala drugo (None: prva izbira), in ključ izbire
+        self.since = since
+        self.pkey = power.key(sensors["p"], since)
+        self.offers = False
+        self._busy = False
+        self._powers: set[asyncio.Task] = set()
         self.keys: dict[str, list[str]] = {}
         for key, entity_id in sensors.items():
             self.keys.setdefault(entity_id, []).append(key)
@@ -503,8 +515,9 @@ class Line:
             async_track_state_report_event(self.hass, entities, self._changed),
         ]
         tasks: list[asyncio.Task] = []
+        self._busy = False
         try:
-            await self._async_send(ws, json.dumps(hello(self.sensors), separators=(",", ":")))
+            await self._async_send(ws, json.dumps(hello(self.sensors, self._offer()), separators=(",", ":")))
             await self._async_send(ws, self._reading(self.pacer.due(self.hass.loop.time(), self._available)))
             self.connected = True
             tasks = [
@@ -513,7 +526,7 @@ class Line:
             ]
             async for msg in ws:
                 if msg.type is aiohttp.WSMsgType.TEXT:
-                    self._frame(msg.data, gets)
+                    self._frame(msg.data, gets, ws)
                 elif msg.type is aiohttp.WSMsgType.ERROR:
                     break
         except (aiohttp.ClientError, ConnectionError) as err:
@@ -522,8 +535,9 @@ class Line:
             self.connected = False
             for unsub in unsubs:
                 unsub()
-            for task in tasks:
+            for task in (*tasks, *self._powers):
                 task.cancel()
+            self._powers.clear()
             if not self.closing and not ws.closed:
                 with suppress(Exception):
                     async with asyncio.timeout(CLOSE_TIMEOUT):
@@ -554,8 +568,20 @@ class Line:
         async with self._send_lock:
             await ws.send_str(text)
 
-    def _frame(self, data: str, gets: asyncio.Queue[dict[str, Any]]) -> None:
-        """Sporočilo porabim: get in rate; pong, neznane vrste, polja in ne-JSON se prezrejo."""
+    def _offer(self) -> dict[str, Any] | None:
+        """Polja hello za zgodovino moči: samo naprava (nikoli hiša) in samo, kadar zapisovalnik piše njeno moč."""
+        self.offers = self.source != HOUSE and power.offered(self.hass, self.sensors["p"])
+        if not self.offers:
+            return None
+        found: dict[str, Any] = {"phist": power.VERSION, "pkey": self.pkey}
+        if self.since is not None:
+            found["pfrom"] = self.since
+        return found
+
+    def _frame(
+        self, data: str, gets: asyncio.Queue[dict[str, Any]], ws: aiohttp.ClientWebSocketResponse | None = None
+    ) -> None:
+        """Sporočilo porabim: get, pget in rate; pong, neznane vrste, polja in ne-JSON se prezrejo."""
         if data == "pong":
             return
         try:
@@ -575,6 +601,17 @@ class Line:
                 gets.put_nowait(frame)
             except asyncio.QueueFull:
                 _LOGGER.debug("Live line %s: too many history requests, one dropped", self.name)
+        elif frame.get("t") == "pget" and ws is not None:
+            if (ask := power.request(frame)) is None:
+                return
+            if len(self._powers) >= PGETS:
+                _LOGGER.debug("Live line %s: too many power history requests, one dropped", self.name)
+                return
+            task = self.hass.async_create_background_task(
+                self._async_power(ws, *ask), f"{DOMAIN} live {self.name} pget"
+            )
+            self._powers.add(task)
+            task.add_done_callback(self._powers.discard)
 
     async def _async_pump(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Pošilja vrednosti, ko jih Pacer dovoli, in ping vsakih 15 s; ena budilka za najbližji rok."""
@@ -615,6 +652,40 @@ class Line:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Live line %s: history not sent (%s)", self.name, type(err).__name__)
                 return
+
+    async def _async_power(
+        self, ws: aiohttp.ClientWebSocketResponse, ident: int, pkey: str, start: Any, end: Any
+    ) -> None:
+        """pspan za pget: energija in pokrite sekunde po četrt urah iz zapisane moči te naprave, ali koda napake. Teče
+        ob get in ob vrednostih; odgovor gre samo na povezavo, ki je vprašala."""
+        answer: dict[str, Any] = {"t": "pspan", "id": ident, "pkey": pkey, "from": start, "to": end}
+        if not self.offers:
+            answer["error"] = "unavailable"
+        elif pkey != self.pkey:
+            answer["error"] = "changed"
+        elif (span := power.bounds(start, end, time.time())) is None:
+            answer["error"] = "invalid"
+        elif self._busy:
+            answer["error"] = "busy"
+        else:
+            self._busy = True
+            try:
+                answer.update(await power.async_read(self.hass, self.sensors["p"], *span, self.since))
+            except power.Refused as err:
+                answer["error"] = err.code
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Live line %s: power history not read (%s)", self.name, type(err).__name__)
+                answer["error"] = "unavailable"
+            finally:
+                self._busy = False
+        try:
+            await self._async_send(ws, json.dumps(answer, separators=(",", ":")))
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Live line %s: power history not sent (%s)", self.name, type(err).__name__)
 
     async def _async_span(self, frame: dict[str, Any]) -> str:
         """span za get (pogodba v2.3): stanja števcev iz zapisovalnika v [from, to], po straneh z next."""
@@ -670,7 +741,7 @@ class Live:
         self.hass = hass
         self.link = link
         self.store = store(hass, link.entry.entry_id)
-        # merilno mesto → vir → {"sensors", "url", "replaced"}
+        # merilno mesto → vir → {"sensors", "url", "replaced"} in pri napravi "since", ko je moč zamenjala drugo entiteto
         self.meters: dict[str, dict[str, dict[str, Any]]] = {}
         self.lines: dict[tuple[str, str], Line] = {}
         self.running = False
@@ -697,6 +768,9 @@ class Live:
                     "url": saved.get("url") if isinstance(saved.get("url"), str) else None,
                     "replaced": saved.get("replaced") is True,
                 }
+                since = saved.get("since")
+                if source != HOUSE and isinstance(since, int) and not isinstance(since, bool) and since > 0:
+                    self.meters[meter][source]["since"] = since
 
     def get(self) -> dict[str, Any]:
         """Odgovor live_get: brez naslova, samo ali ga vir ima in ali je njegova povezava odprta."""
@@ -730,7 +804,7 @@ class Live:
         # naslov drugega porabim (spremenljivka okolja za razvoj) se ne odpre: ključ gre samo na svoj porabim
         if not self.running or saved["replaced"] or not valid_url(saved["url"]):
             return
-        line = Line(self, meter, source, saved["url"], dict(saved["sensors"]))
+        line = Line(self, meter, source, saved["url"], dict(saved["sensors"]), saved.get("since"))
         self.lines[(meter, source)] = line
         line.start()
 
@@ -752,6 +826,11 @@ class Live:
             if not url:
                 return False
             self.meters.setdefault(meter, {})[source] = {"sensors": sensors, "url": url, "replaced": False}
+            if source != HOUSE and old is not None:
+                # zgodovina moči: ista entiteta obdrži svoj začetek, zamenjana ga dobi zdaj (prej je merila nekaj drugega)
+                since = old.get("since") if old["sensors"]["p"] == sensors["p"] else int(time.time())
+                if since is not None:
+                    self.meters[meter][source]["since"] = since
             await self._async_save()
             await self._async_stop_line(meter, source)
             self._start(meter, source)

@@ -8,7 +8,7 @@ import os
 import re
 
 DOMAIN = "daily_energy_mojelektro"
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 
 
 def _porabim(value: str | None) -> str:

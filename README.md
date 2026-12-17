@@ -74,6 +74,8 @@ ponovni zagon → Settings → Devices & services → **Add integration** → **
 
 **Zasebnost.** Podatki in API-žeton za Moj Elektro so shranjeni na porabim.com ([politika zasebnosti](https://porabim.com/zasebnost)). Home Assistant hrani samo ključ za dostop do porabim.com, ki nikoli ne pride do vašega brskalnika. Obisk spletne strani porabim.com se zabeleži le ob odprtju nadzorne plošče, ne pa tudi ob vsakem posodabljanju podatkov.
 
+**Manjkajoči intervali naprav.** Napravam, ki ste jih v Porabim dodali iz entitet Home Assistanta, integracija na zahtevo porabim.com izračuna energijo manjkajočih 15-minutnih intervalov iz zgodovine moči v Home Assistantu. Vrzeli po prekinjeni povezavi ali ponovnem zagonu se dopolnijo same, tudi ko plošča ni odprta. Dovolj je zgodovina stanj entitete moči, ki jo hrani zapisovalnik (privzeto 10 dni); statistika ni potrebna. Čas, ko je bil Home Assistant ugasnjen ali entiteta nedosegljiva, ostane prazen. Iz Home Assistanta gresta samo energija in število izmerjenih sekund vsakega intervala, nikoli ime entitete ali njena stanja. Dopolnjevanje deluje od različice 3.1.1 in ko ga porabim.com zahteva; sicer integracija deluje kot prej.
+
 **Več merilnih mest.** Vsa merilna mesta so prikazana v istem računu in v istem vnosu v stranski vrstici. Novo merilno mesto lahko dodate z gumbom **+** na plošči Daily Energy ali prek možnosti **Dodaj integracijo**. V obeh primerih vnesete merilno mesto in žeton.
 
 **Račun za Home Assistant.** Integracija uporablja en račun na porabim.com. Račun ostane enak tudi, če integracijo izbrišete in jo nato znova dodate. Če integracijo izbrišete, se povezava s porabim.com prekine. Ob ponovni nastavitvi izberete eno od merilnih mest, ki so že povezana z vašim računom.
